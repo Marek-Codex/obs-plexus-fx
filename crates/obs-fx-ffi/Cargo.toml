@@ -1,0 +1,13 @@
+[package]
+name = "obs-fx-ffi"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lib]
+name = "obs_fx_ffi"
+crate-type = ["staticlib"]
+
+[dependencies]
+fx-core = { path = "../fx-core" }

@@ -1,0 +1,258 @@
+// Plexus Outline, Glow & Shadow (v1.0.0)
+// True GPU 1+JFA Signed Distance Field pipeline (GS_RGBA16F ping-pong)
+// storing (nearest_inside_uv.xy, nearest_outside_uv.zw) for crisp outer & inner contours.
+
+uniform float4x4 ViewProj;
+uniform texture2d fx_input;
+uniform texture2d jfa_tex;
+
+uniform float2 in_size;          // px
+uniform float2 out_size;         // px (in_size + 2 * pad_px)
+uniform float2 pad_px;           // px
+uniform float2 jfa_texel_size;   // 1 / jfa_size
+uniform float step_px;           // JFA jump distance in JFA grid pixels
+uniform float alpha_threshold;   // default 0.5
+
+// Outline
+uniform int outline_enabled;
+uniform int outline_align;       // 0=Outside, 1=Center, 2=Inside
+uniform float outline_width;     // px
+uniform float4 outline_color1;   // rgb + opacity
+uniform float4 outline_color2;
+uniform int outline_gradient;
+uniform float outline_grad_angle;
+
+// Outer Glow
+uniform int outer_glow_enabled;
+uniform float4 outer_glow_color; // rgb + intensity
+uniform float outer_glow_radius; // px
+
+// Inner Glow
+uniform int inner_glow_enabled;
+uniform float4 inner_glow_color; // rgb + intensity
+uniform float inner_glow_radius; // px
+
+// Drop Shadow
+uniform int shadow_enabled;
+uniform float4 shadow_color;     // rgb + opacity
+uniform float2 shadow_offset_px; // px
+uniform float shadow_blur_px;    // px
+uniform float shadow_spread_px;  // px
+
+sampler_state linear_clamp { Filter = Linear; AddressU = Clamp; AddressV = Clamp; };
+sampler_state point_clamp { Filter = Point; AddressU = Clamp; AddressV = Clamp; };
+
+struct VertData {
+    float4 pos : POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData input)
+{
+    VertData output;
+    output.pos = mul(float4(input.pos.xyz, 1.0), ViewProj);
+    output.uv = input.uv;
+    return output;
+}
+
+float4 sample_padded(float2 out_uv)
+{
+    float2 src_uv = (out_uv * out_size - pad_px) / max(in_size, float2(1.0, 1.0));
+    if (src_uv.x < 0.0 || src_uv.x > 1.0 || src_uv.y < 0.0 || src_uv.y > 1.0)
+        return float4(0.0, 0.0, 0.0, 0.0);
+    return fx_input.Sample(linear_clamp, src_uv);
+}
+
+float sample_padded_alpha(float2 out_uv)
+{
+    return sample_padded(out_uv).a;
+}
+
+float4 PSJfaInit(VertData input) : TARGET
+{
+    float a = sample_padded_alpha(input.uv);
+    bool is_in = (a >= alpha_threshold);
+
+    float2 seed_in = float2(-10.0, -10.0);
+    float2 seed_out = float2(-10.0, -10.0);
+
+    // Sub-pixel edge seed adjustment along alpha gradient when near contour.
+    float2 tex = 1.0 / max(out_size, float2(1.0, 1.0));
+    float axp = sample_padded_alpha(input.uv + float2( tex.x, 0.0));
+    float axm = sample_padded_alpha(input.uv + float2(-tex.x, 0.0));
+    float ayp = sample_padded_alpha(input.uv + float2(0.0,  tex.y));
+    float aym = sample_padded_alpha(input.uv + float2(0.0, -tex.y));
+    float2 grad = float2(axp - axm, ayp - aym);
+    float gl = length(grad);
+    float2 seed_uv = input.uv;
+    if (gl > 1e-4 && a > 0.02 && a < 0.98) {
+        float2 n = grad / gl;
+        float offset = clamp((alpha_threshold - a) / (gl * 0.5), -0.5, 0.5);
+        seed_uv = input.uv + n * offset * tex;
+    }
+
+    if (is_in)
+        seed_in = seed_uv;
+    else
+        seed_out = seed_uv;
+
+    return float4(seed_in, seed_out);
+}
+
+float4 PSJfaStep(VertData input) : TARGET
+{
+    float2 best_in = float2(-10.0, -10.0);
+    float2 best_out = float2(-10.0, -10.0);
+    float best_in_d2 = 1e30;
+    float best_out_d2 = 1e30;
+
+    float2 jump = step_px * jfa_texel_size;
+
+    [unroll]
+    for (int dy = -1; dy <= 1; ++dy) {
+        [unroll]
+        for (int dx = -1; dx <= 1; ++dx) {
+            float2 cuv = input.uv + float2((float)dx, (float)dy) * jump;
+            if (cuv.x < 0.0 || cuv.x > 1.0 || cuv.y < 0.0 || cuv.y > 1.0) {
+                // Out-of-bounds pixels are always outside the silhouette.
+                float2 diff = (cuv - input.uv) * out_size;
+                float d2 = dot(diff, diff);
+                if (d2 < best_out_d2) {
+                    best_out_d2 = d2;
+                    best_out = cuv;
+                }
+                continue;
+            }
+
+            float4 s = jfa_tex.Sample(point_clamp, cuv);
+            if (s.x > -5.0) {
+                float2 diff = (s.xy - input.uv) * out_size;
+                float d2 = dot(diff, diff);
+                if (d2 < best_in_d2) {
+                    best_in_d2 = d2;
+                    best_in = s.xy;
+                }
+            }
+            if (s.z > -5.0) {
+                float2 diff = (s.zw - input.uv) * out_size;
+                float d2 = dot(diff, diff);
+                if (d2 < best_out_d2) {
+                    best_out_d2 = d2;
+                    best_out = s.zw;
+                }
+            }
+        }
+    }
+
+    return float4(best_in, best_out);
+}
+
+// Negative inside, positive outside (in output pixels).
+float eval_signed_dist(float2 out_uv)
+{
+    if (out_uv.x < 0.0 || out_uv.x > 1.0 || out_uv.y < 0.0 || out_uv.y > 1.0)
+        return 1e4;
+
+    float4 s = jfa_tex.Sample(point_clamp, out_uv);
+    float d_in = (s.x > -5.0) ? length((s.xy - out_uv) * out_size) : 1e4;
+    float d_out = (s.z > -5.0) ? length((s.zw - out_uv) * out_size) : 1e4;
+
+    // Smoothly bridge the sub-pixel contour using real alpha when inside 0..1 band.
+    float a = sample_padded_alpha(out_uv);
+    float raw_sdf = d_in - d_out;
+    if (a > 0.02 && a < 0.98) {
+        return clamp((0.5 - a), -1.0, 1.0);
+    }
+    return raw_sdf;
+}
+
+float4 premul_over(float4 fg, float4 bg)
+{
+    return float4(fg.rgb + bg.rgb * (1.0 - fg.a), saturate(fg.a + bg.a * (1.0 - fg.a)));
+}
+
+float4 PSComposite(VertData input) : TARGET
+{
+    float4 src = sample_padded(input.uv);
+    float sdf = eval_signed_dist(input.uv);
+    float4 acc = float4(0.0, 0.0, 0.0, 0.0);
+
+    // 1) Drop shadow (backmost)
+    if (shadow_enabled != 0 && shadow_color.a > 0.001) {
+        float2 sh_uv = input.uv - (shadow_offset_px / max(out_size, float2(1.0, 1.0)));
+        float sh_sdf = eval_signed_dist(sh_uv) - shadow_spread_px;
+        float blur = max(shadow_blur_px, 1.0);
+        float sh_t = smoothstep(blur, -blur * 0.15, sh_sdf);
+        // Smooth Gaussian-like falloff
+        float sh_cov = sh_t * sh_t;
+        float sa = saturate(sh_cov * shadow_color.a);
+        acc = premul_over(float4(shadow_color.rgb * sa, sa), acc);
+    }
+
+    // 2) Outer glow (behind source & outline)
+    if (outer_glow_enabled != 0 && outer_glow_radius > 0.01 && outer_glow_color.a > 0.001) {
+        float r = max(outer_glow_radius, 0.5);
+        float norm_d = max(sdf, 0.0) / r;
+        float glow = exp(-norm_d * norm_d * 4.5) * saturate(1.0 - norm_d);
+        float ga = saturate(glow * outer_glow_color.a);
+        acc = premul_over(float4(outer_glow_color.rgb * ga, ga), acc);
+    }
+
+    // 3) Outline (outside & center sit behind source; inside sits over source)
+    float4 out_col = outline_color1;
+    if (outline_gradient != 0) {
+        float2 dir = float2(cos(outline_grad_angle), sin(outline_grad_angle));
+        float t = saturate(dot(input.uv - 0.5, dir) + 0.5);
+        out_col = lerp(outline_color1, outline_color2, t);
+    }
+
+    if (outline_enabled != 0 && outline_align != 2 && outline_width > 0.01) {
+        float outer_edge = (outline_align == 1) ? (outline_width * 0.5) : outline_width;
+        float o_cov = saturate(outer_edge - sdf + 0.5);
+        float oa = saturate(o_cov * out_col.a);
+        acc = premul_over(float4(out_col.rgb * oa, oa), acc);
+    }
+
+    // 4) Original padded source
+    acc = premul_over(src, acc);
+
+    // 5) Inner outline (on top of source alpha)
+    if (outline_enabled != 0 && outline_align == 2 && outline_width > 0.01 && src.a > 0.001) {
+        float i_cov = saturate(outline_width + sdf + 0.5);
+        float ia = saturate(i_cov * out_col.a * src.a);
+        acc = premul_over(float4(out_col.rgb * ia, ia), acc);
+    }
+
+    // 6) Inner glow / rim light (masked to source alpha)
+    if (inner_glow_enabled != 0 && inner_glow_radius > 0.01 && inner_glow_color.a > 0.001 && src.a > 0.001) {
+        float ir = max(inner_glow_radius, 0.5);
+        float norm_in = max(-sdf, 0.0) / ir;
+        float ig = exp(-norm_in * norm_in * 4.0) * saturate(1.0 - norm_in);
+        float ia = saturate(ig * inner_glow_color.a * src.a);
+        // Screen-like lift over source while keeping source alpha intact
+        acc.rgb = acc.rgb + inner_glow_color.rgb * ia * (1.0 - acc.rgb * 0.35);
+    }
+
+    return acc;
+}
+
+technique JfaInit {
+    pass {
+        vertex_shader = VSDefault(input);
+        pixel_shader  = PSJfaInit(input);
+    }
+}
+
+technique JfaStep {
+    pass {
+        vertex_shader = VSDefault(input);
+        pixel_shader  = PSJfaStep(input);
+    }
+}
+
+technique SdfComposite {
+    pass {
+        vertex_shader = VSDefault(input);
+        pixel_shader  = PSComposite(input);
+    }
+}

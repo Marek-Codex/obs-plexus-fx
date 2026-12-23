@@ -1,0 +1,99 @@
+// Plexus 3D Transform (v1.0.0)
+// Perspective, Orthographic & exact 4-Corner Pin homography with 4-tap rotated-grid SSAA,
+// analytical AA edges, and optional depth shading (premultiplied-alpha safe).
+
+uniform float4x4 ViewProj;
+uniform texture2d fx_input;
+
+uniform float4 h_row0;       // maps output UV [u, v, 1] -> source [sx, sy, sw]
+uniform float4 h_row1;
+uniform float4 h_row2;
+uniform float4 depth_row;    // maps source UV [u, v, 1] -> relative depth W / focal
+
+uniform int edge_mode;       // 0=Transparent(AA), 1=Clamp, 2=Mirror, 3=Tile/Repeat
+uniform int ssaa_mode;       // 0=Bilinear, 1=4-Tap Rotated Grid SSAA
+uniform float depth_shade;   // 0..1
+
+sampler_state linear_clamp { Filter = Linear; AddressU = Clamp; AddressV = Clamp; };
+sampler_state linear_mirror { Filter = Linear; AddressU = Mirror; AddressV = Mirror; };
+sampler_state linear_wrap { Filter = Linear; AddressU = Wrap; AddressV = Wrap; };
+
+struct VertData {
+    float4 pos : POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData input)
+{
+    VertData output;
+    output.pos = mul(float4(input.pos.xyz, 1.0), ViewProj);
+    output.uv = input.uv;
+    return output;
+}
+
+float4 sample_warped(float2 suv, float2 fw)
+{
+    if (edge_mode == 1)
+        return fx_input.Sample(linear_clamp, suv);
+    if (edge_mode == 2)
+        return fx_input.Sample(linear_mirror, suv);
+    if (edge_mode == 3)
+        return fx_input.Sample(linear_wrap, suv);
+
+    // Smooth ~1.2 px analytical coverage along outer edges of the projected quad.
+    float2 safe_fw = max(fw, float2(1e-5, 1e-5));
+    float dist_x = min(suv.x, 1.0 - suv.x) / safe_fw.x;
+    float dist_y = min(suv.y, 1.0 - suv.y) / safe_fw.y;
+    float cov = saturate(min(dist_x, dist_y) + 0.5);
+    if (cov <= 0.0)
+        return float4(0.0, 0.0, 0.0, 0.0);
+    return fx_input.Sample(linear_clamp, suv) * cov;
+}
+
+float4 project_tap(float2 out_uv, float2 fw_base)
+{
+    float3 p = float3(out_uv, 1.0);
+    float3 q = float3(dot(h_row0.xyz, p), dot(h_row1.xyz, p), dot(h_row2.xyz, p));
+    if (q.z <= 1e-5)
+        return float4(0.0, 0.0, 0.0, 0.0);
+    float2 suv = q.xy / q.z;
+    return sample_warped(suv, fw_base);
+}
+
+float4 PSTransform(VertData input) : TARGET
+{
+    float3 p = float3(input.uv, 1.0);
+    float3 q = float3(dot(h_row0.xyz, p), dot(h_row1.xyz, p), dot(h_row2.xyz, p));
+    if (q.z <= 1e-5)
+        return float4(0.0, 0.0, 0.0, 0.0);
+
+    float2 center_uv = q.xy / q.z;
+    float2 fw = fwidth(center_uv);
+
+    float4 col;
+    if (ssaa_mode != 0) {
+        float2 dx = ddx(input.uv);
+        float2 dy = ddy(input.uv);
+        // 4-tap rotated grid supersampling keeps tilted gameplay & UI text crisp.
+        col = project_tap(input.uv + dx * -0.125 + dy * -0.375, fw) * 0.25;
+        col += project_tap(input.uv + dx *  0.375 + dy * -0.125, fw) * 0.25;
+        col += project_tap(input.uv + dx * -0.375 + dy *  0.125, fw) * 0.25;
+        col += project_tap(input.uv + dx *  0.125 + dy *  0.375, fw) * 0.25;
+    } else {
+        col = sample_warped(center_uv, fw);
+    }
+
+    if (depth_shade > 0.001 && col.a > 1e-5) {
+        float rel_w = max(dot(depth_row.xyz, float3(saturate(center_uv), 1.0)), 0.15);
+        float light = lerp(1.0, clamp(1.0 / pow(rel_w, 0.85), 0.35, 1.2), depth_shade);
+        col.rgb = col.rgb * light;
+    }
+    return col;
+}
+
+technique Draw {
+    pass {
+        vertex_shader = VSDefault(input);
+        pixel_shader  = PSTransform(input);
+    }
+}

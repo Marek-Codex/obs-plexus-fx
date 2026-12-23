@@ -1,0 +1,259 @@
+// Plexus Chroma Keyer (v1.0.0)
+// 2-pass broadcast-grade linear-RGB screen-difference chroma keyer with:
+//   Pass 1 (MattePass):     linear-RGB screen projection, Shadow Curtain Assist,
+//                           Hair & Fine Detail high-frequency lift -> GS_RGBA16F (a, src_a, lum, 1)
+//   Pass 2 (CompositePass): alpha-only choke & feather, energy-preserving luma-restored
+//                           despill + optional ambient spill tint, diagnostic matte views.
+
+uniform float4x4 ViewProj;
+uniform texture2d fx_input;
+uniform texture2d matte_tex;
+
+uniform float2 texel_size;       // 1 / src_size
+uniform float4 key_linear;       // xyz = linear key RGB, w = 1.0 chromatic / 0.0 fallback
+uniform float4 u_key;            // xyz = unit screen chroma axis, w = s_key magnitude
+uniform float4 u_orth;           // xyz = unit orthogonal chroma axis
+uniform float sim_low;
+uniform float sim_high;
+uniform float clip_black_01;
+uniform float clip_white_01;
+uniform float shadow_assist_01;
+uniform float hair_detail_01;
+uniform float choke_px;
+uniform float feather_px;
+uniform float spill_01;
+uniform float luma_restore_01;
+uniform float4 spill_tint_lin;   // xyz = linear tint RGB, w = strength 0..1
+uniform int view_mode;           // 0=FinalComposite, 1=AlphaMatteBW, 2=MatteStatus, 3=DespilledRGB
+
+sampler_state linear_clamp { Filter = Linear; AddressU = Clamp; AddressV = Clamp; };
+
+struct VertData {
+    float4 pos : POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData input)
+{
+    VertData output;
+    output.pos = mul(float4(input.pos.xyz, 1.0), ViewProj);
+    output.uv = input.uv;
+    return output;
+}
+
+float3 srgb_to_linear3(float3 c)
+{
+    float3 x = saturate(c);
+    float3 lo = x / 12.92;
+    float3 hi = pow((x + 0.055) / 1.055, 2.4);
+    return lerp(hi, lo, step(x, float3(0.04045, 0.04045, 0.04045)));
+}
+
+float3 linear_to_srgb3(float3 c)
+{
+    float3 x = saturate(c);
+    float3 lo = x * 12.92;
+    float3 hi = 1.055 * pow(max(x, float3(1e-6, 1e-6, 1e-6)), 1.0 / 2.4) - 0.055;
+    return lerp(hi, lo, step(x, float3(0.0031308, 0.0031308, 0.0031308)));
+}
+
+float rec709_luma(float3 lin)
+{
+    return dot(lin, float3(0.2126, 0.7152, 0.0722));
+}
+
+float3 sample_straight_lin(float2 uv, out float out_alpha)
+{
+    float4 pm = fx_input.Sample(linear_clamp, uv);
+    out_alpha = saturate(pm.a);
+    float3 straight = (pm.a > 1e-4) ? saturate(pm.rgb / pm.a) : float3(0.0, 0.0, 0.0);
+    return srgb_to_linear3(straight);
+}
+
+float compute_raw_alpha(float3 lin)
+{
+    if (key_linear.w < 0.5 || u_key.w <= 1e-4) {
+        // Achromatic fallback (gray/black/white key): Euclidean distance in linear RGB.
+        float dist = length(lin - key_linear.rgb);
+        return smoothstep(sim_low * 0.5, sim_high * 0.5, dist);
+    }
+
+    float y = rec709_luma(lin);
+    float3 c = lin - float3(y, y, y);
+    float pk = dot(c, u_key.xyz);
+    // Pure black, white, and neutral grays have pk == 0 -> never key them out.
+    if (pk <= 0.002)
+        return 1.0;
+
+    float po = abs(dot(c, u_orth.xyz));
+    float s_key = u_key.w;
+    float pk_norm = pk / s_key;
+    float po_norm = po / s_key;
+
+    // Shadow Curtain Assist: boost shaded screen regions that remain high chroma purity.
+    float purity = saturate(1.0 - po_norm / max(pk_norm, 0.001));
+    float shadow_lift = shadow_assist_01 * purity * saturate(1.0 - y * 1.5) * 0.45;
+    float screen_metric = pk_norm - po_norm * 1.15 + shadow_lift;
+
+    return 1.0 - smoothstep(sim_low, sim_high, screen_metric);
+}
+
+float4 PSMatte(VertData input) : TARGET
+{
+    float src_a = 0.0;
+    float3 lin = sample_straight_lin(input.uv, src_a);
+    float lum = rec709_luma(lin);
+
+    float raw_a = compute_raw_alpha(lin);
+    float denom = max(clip_white_01 - clip_black_01, 0.005);
+    float a = saturate((raw_a - clip_black_01) / denom);
+
+    // Hair & Fine Detail Recovery: lift high-frequency luma detail inside the transition band.
+    if (hair_detail_01 > 0.001) {
+        float ax = 0.0;
+        float lum_xp = rec709_luma(sample_straight_lin(input.uv + float2( texel_size.x, 0.0), ax));
+        float lum_xm = rec709_luma(sample_straight_lin(input.uv + float2(-texel_size.x, 0.0), ax));
+        float lum_yp = rec709_luma(sample_straight_lin(input.uv + float2(0.0,  texel_size.y), ax));
+        float lum_ym = rec709_luma(sample_straight_lin(input.uv + float2(0.0, -texel_size.y), ax));
+        float lum_avg = 0.25 * (lum_xp + lum_xm + lum_yp + lum_ym);
+        float hf = abs(lum - lum_avg);
+        float edge_band = 4.0 * a * (1.0 - a);
+        a = saturate(a + hair_detail_01 * edge_band * saturate(hf * 8.0) * 0.45);
+    }
+
+    return float4(a, src_a, lum, 1.0);
+}
+
+float sample_matte_a(float2 uv)
+{
+    return matte_tex.Sample(linear_clamp, uv).r;
+}
+
+float filter_matte_alpha(float2 uv, float center_a)
+{
+    float a = center_a;
+
+    // 1) Alpha-only spatial choke (erode when > 0, dilate when < 0). Never blurs RGB!
+    if (abs(choke_px) > 0.02) {
+        float r = abs(choke_px);
+        float extreme = center_a;
+        [unroll]
+        for (int i = 0; i < 8; ++i) {
+            float ang = (float)i * 0.78539816339;
+            float2 off = float2(cos(ang), sin(ang)) * r * texel_size;
+            float sa = sample_matte_a(uv + off);
+            extreme = (choke_px > 0.0) ? min(extreme, sa) : max(extreme, sa);
+        }
+        float blend = saturate(r * 0.65);
+        a = lerp(a, extreme, blend);
+    }
+
+    // 2) Alpha-only circular Gaussian feather.
+    if (feather_px > 0.02) {
+        float sum = a * 0.24;
+        float wsum = 0.24;
+        [unroll]
+        for (int j = 0; j < 8; ++j) {
+            float ang = (float)j * 0.78539816339;
+            float2 off = float2(cos(ang), sin(ang)) * feather_px * texel_size;
+            float w = (j % 2 == 0) ? 0.11 : 0.08;
+            sum += sample_matte_a(uv + off) * w;
+            wsum += w;
+        }
+        a = sum / wsum;
+    }
+
+    return saturate(a);
+}
+
+float3 apply_despill(float3 lin)
+{
+    if (spill_01 <= 0.001 || key_linear.w < 0.5 || u_key.w <= 1e-4)
+        return lin;
+
+    float y0 = rec709_luma(lin);
+    float3 d = lin;
+    float spill_amt = 0.0;
+
+    bool is_green = (key_linear.g > key_linear.r * 1.15 && key_linear.g > key_linear.b * 1.15);
+    bool is_blue  = (key_linear.b > key_linear.r * 1.15 && key_linear.b > key_linear.g * 1.15);
+
+    if (is_green) {
+        float limit = lerp(0.5 * (lin.r + lin.b), max(lin.r, lin.b), 0.35);
+        float excess = max(lin.g - limit, 0.0);
+        d.g = lin.g - excess * spill_01;
+        spill_amt = saturate(excess / max(u_key.w, 0.05)) * spill_01;
+    } else if (is_blue) {
+        float limit = lerp(0.5 * (lin.r + lin.g), max(lin.r, lin.g), 0.35);
+        float excess = max(lin.b - limit, 0.0);
+        d.b = lin.b - excess * spill_01;
+        spill_amt = saturate(excess / max(u_key.w, 0.05)) * spill_01;
+    } else {
+        float3 c = lin - float3(y0, y0, y0);
+        float pk = max(dot(c, u_key.xyz), 0.0);
+        d = max(lin - pk * spill_01 * u_key.xyz, float3(0.0, 0.0, 0.0));
+        spill_amt = saturate(pk / max(u_key.w, 0.05)) * spill_01;
+    }
+
+    // Energy-preserving luma restore adds equally to all channels so neutral balance holds.
+    float y1 = rec709_luma(d);
+    d = max(d + (y0 - y1) * luma_restore_01, float3(0.0, 0.0, 0.0));
+
+    // Optional ambient spill tint matched to original luminance.
+    if (spill_tint_lin.w > 0.001 && spill_amt > 0.001) {
+        float tint_lum = max(rec709_luma(spill_tint_lin.rgb), 1e-4);
+        float3 matched = spill_tint_lin.rgb * (max(y0, 0.0) / tint_lum);
+        d = lerp(d, matched, saturate(spill_amt * spill_tint_lin.w * 0.65));
+    }
+
+    return saturate(d);
+}
+
+float4 PSComposite(VertData input) : TARGET
+{
+    float4 matte_s = matte_tex.Sample(linear_clamp, input.uv);
+    float orig_a = saturate(matte_s.g);
+    float key_a = filter_matte_alpha(input.uv, matte_s.r);
+    float final_a = saturate(key_a * orig_a);
+
+    if (view_mode == 1) {
+        // AlphaMatteBW (opaque grayscale preview)
+        return float4(final_a, final_a, final_a, 1.0);
+    }
+
+    if (view_mode == 2) {
+        // MatteStatus: black = background, white = solid subject, #3CA0FF cyan = transition edge
+        if (final_a <= 0.02)
+            return float4(0.0, 0.0, 0.0, 1.0);
+        if (final_a >= 0.98)
+            return float4(1.0, 1.0, 1.0, 1.0);
+        return float4(0.2353, 0.6275, 1.0, 1.0);
+    }
+
+    float src_a_unused = 0.0;
+    float3 lin = sample_straight_lin(input.uv, src_a_unused);
+    float3 despilled_lin = apply_despill(lin);
+    float3 out_srgb = linear_to_srgb3(despilled_lin);
+
+    if (view_mode == 3) {
+        // DespilledRGB (premultiplied by original source alpha, matte cut disabled)
+        return float4(out_srgb * orig_a, orig_a);
+    }
+
+    // FinalComposite (standard OBS premultiplied output)
+    return float4(out_srgb * final_a, final_a);
+}
+
+technique MattePass {
+    pass {
+        vertex_shader = VSDefault(input);
+        pixel_shader  = PSMatte(input);
+    }
+}
+
+technique CompositePass {
+    pass {
+        vertex_shader = VSDefault(input);
+        pixel_shader  = PSComposite(input);
+    }
+}

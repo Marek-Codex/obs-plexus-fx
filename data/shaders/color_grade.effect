@@ -1,0 +1,183 @@
+// Plexus Color Grade (v1.0.0)
+// Broadcast color grading + alpha-aware sharpen + skin-protected vibrance +
+// split toning + 2D-strip trilinear .cube 3D LUT + vignette (premultiplied-alpha safe).
+
+uniform float4x4 ViewProj;
+uniform texture2d fx_input;
+uniform texture2d lut_tex;
+
+uniform float2 frame_size;
+uniform float exposure_gain;
+uniform float contrast_amount;     // -1..1
+uniform float highlights_amount;   // -1..1
+uniform float shadows_amount;      // -1..1
+uniform float4 wb_row0;
+uniform float4 wb_row1;
+uniform float4 wb_row2;
+uniform float vibrance_amount;     // -1..1
+uniform float saturation_gain;     // 0..2
+uniform float vignette_amount;     // -1..1
+uniform float sharpen_amount;      // 0..1
+uniform float rolloff_amount;      // 0..1
+uniform float4 lift_val;
+uniform float4 inv_gamma_val;
+uniform float4 gain_val;
+uniform float4 split_shadow;
+uniform float4 split_highlight;
+uniform float split_strength;      // 0..1
+uniform float skin_protect;        // 0 or 1
+uniform float mix_amount;          // 0..1
+
+// .cube LUT packed as 2D Hald strip: width = N*N, height = N
+uniform int lut_enabled;
+uniform float lut_size;            // N
+uniform float lut_strength;        // 0..1
+uniform float4 lut_domain_min;
+uniform float4 lut_domain_max;
+
+sampler_state linear_clamp { Filter = Linear; AddressU = Clamp; AddressV = Clamp; };
+
+struct VertData {
+    float4 pos : POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData input)
+{
+    VertData output;
+    output.pos = mul(float4(input.pos.xyz, 1.0), ViewProj);
+    output.uv = input.uv;
+    return output;
+}
+
+float luma709(float3 c)
+{
+    return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+float3 sample_lut3d(float3 c)
+{
+    float n = max(lut_size, 2.0);
+    float3 denom = max(lut_domain_max.rgb - lut_domain_min.rgb, float3(1e-5, 1e-5, 1e-5));
+    float3 uvw = saturate((c - lut_domain_min.rgb) / denom);
+    float3 pos = uvw * (n - 1.0);
+
+    // Clamp R inside [0.5 .. N-0.5] per blue slice to prevent inter-slice bleeding!
+    float b0 = floor(pos.b);
+    float b1 = min(b0 + 1.0, n - 1.0);
+    float bf = pos.b - b0;
+
+    float inv_w = 1.0 / (n * n);
+    float v = (pos.g + 0.5) / n;
+    float u0 = (b0 * n + pos.r + 0.5) * inv_w;
+    float u1 = (b1 * n + pos.r + 0.5) * inv_w;
+
+    float3 s0 = lut_tex.Sample(linear_clamp, float2(u0, v)).rgb;
+    float3 s1 = lut_tex.Sample(linear_clamp, float2(u1, v)).rgb;
+    return lerp(s0, s1, bf);
+}
+
+float4 PSColorGrade(VertData input) : TARGET
+{
+    float4 src_pm = fx_input.Sample(linear_clamp, input.uv);
+    float a = src_pm.a;
+    if (a <= 1e-5)
+        return float4(0.0, 0.0, 0.0, 0.0);
+
+    float3 orig = src_pm.rgb / a;
+    float3 c = orig;
+
+    // 1) Alpha-aware 5-tap unsharp / clarity (zero halos on transparent edges).
+    if (sharpen_amount > 0.001) {
+        float2 tex = 1.0 / max(frame_size, float2(1.0, 1.0));
+        float4 n0 = fx_input.Sample(linear_clamp, input.uv + float2( tex.x, 0.0));
+        float4 n1 = fx_input.Sample(linear_clamp, input.uv + float2(-tex.x, 0.0));
+        float4 n2 = fx_input.Sample(linear_clamp, input.uv + float2(0.0,  tex.y));
+        float4 n3 = fx_input.Sample(linear_clamp, input.uv + float2(0.0, -tex.y));
+        float wsum = n0.a + n1.a + n2.a + n3.a;
+        if (wsum > 1e-4) {
+            float3 blur_nb = (n0.rgb + n1.rgb + n2.rgb + n3.rgb) / wsum;
+            float l_diff = luma709(c - blur_nb);
+            c += l_diff * (sharpen_amount * 1.45);
+        }
+    }
+
+    // 2) White balance 3x3 + exposure EV + optional soft highlight roll-off
+    c = float3(dot(wb_row0.xyz, c), dot(wb_row1.xyz, c), dot(wb_row2.xyz, c));
+    c = max(c * exposure_gain, 0.0);
+    if (rolloff_amount > 0.001) {
+        float l = luma709(c);
+        float knee = lerp(1.0, 0.65, rolloff_amount);
+        if (l > knee) {
+            float excess = l - knee;
+            float comp = knee + excess / (1.0 + excess * rolloff_amount * 1.8);
+            c *= comp / max(l, 1e-5);
+        }
+    }
+
+    // 3) Shadows / Highlights recovery
+    float lum = luma709(c);
+    float shadow_w = (1.0 - smoothstep(0.0, 0.55, lum));
+    float hi_w = smoothstep(0.45, 1.0, lum);
+    c = c + shadows_amount * 0.25 * shadow_w * (1.0 - c)
+          + highlights_amount * 0.25 * hi_w * c;
+
+    // 4) Lift / Gamma / Gain
+    c = max(c * gain_val.rgb + lift_val.rgb, 0.0);
+    c = pow(max(c, float3(1e-6, 1e-6, 1e-6)), inv_gamma_val.rgb);
+
+    // 5) Smooth S-curve contrast around mid-gray (0.5)
+    if (abs(contrast_amount) > 0.001) {
+        float k = 1.0 + contrast_amount * 0.85;
+        c = saturate((c - 0.5) * k + 0.5);
+    }
+
+    // 6) Skin-safe Vibrance & Saturation
+    lum = luma709(c);
+    if (abs(vibrance_amount) > 0.001) {
+        float max_ch = max(c.r, max(c.g, c.b));
+        float min_ch = min(c.r, min(c.g, c.b));
+        float sat_cur = max_ch - min_ch;
+        float skin_w = 1.0;
+        if (skin_protect > 0.5 && c.r > c.g && c.g > c.b && (c.r - c.b) > 0.06) {
+            skin_w = 0.35;
+        }
+        float v_boost = vibrance_amount * (1.0 - sat_cur) * skin_w;
+        c = lerp(float3(lum, lum, lum), c, max(1.0 + v_boost, 0.0));
+    }
+    if (abs(saturation_gain - 1.0) > 0.001) {
+        lum = luma709(c);
+        c = lerp(float3(lum, lum, lum), c, saturation_gain);
+    }
+
+    // 7) Split toning (tint shadows & highlights smoothly)
+    if (split_strength > 0.001) {
+        lum = saturate(luma709(c));
+        float3 tint = lerp(split_shadow.rgb, split_highlight.rgb, smoothstep(0.15, 0.85, lum));
+        c = lerp(c, c * (tint * 2.0), split_strength * 0.55);
+    }
+
+    // 8) Optional .cube 3D LUT
+    if (lut_enabled != 0 && lut_strength > 0.001) {
+        float3 lut_c = sample_lut3d(c);
+        c = lerp(c, lut_c, lut_strength);
+    }
+
+    // 9) Smooth elliptical vignette
+    if (abs(vignette_amount) > 0.001) {
+        float2 d = (input.uv - 0.5) * 2.0;
+        float r2 = dot(d, d);
+        float vig = smoothstep(0.35, 1.9, r2);
+        c = c * max(1.0 + vignette_amount * vig * 0.85, 0.0);
+    }
+
+    float3 out_rgb = lerp(orig, max(c, 0.0), mix_amount);
+    return float4(out_rgb * a, a);
+}
+
+technique Draw {
+    pass {
+        vertex_shader = VSDefault(input);
+        pixel_shader  = PSColorGrade(input);
+    }
+}

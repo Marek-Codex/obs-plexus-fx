@@ -1,0 +1,286 @@
+// Plexus Shape & Mask (v1.0.0)
+// Analytical anti-aliased SDF shapes + live Dynamic Source Masking (premultiplied-alpha safe).
+
+uniform float4x4 ViewProj;
+uniform texture2d fx_input;
+uniform texture2d mask_tex;
+
+uniform int shape_type;        // 0=RoundedRect,1=CircleEllipse,2=Squircle,3=Polygon,4=Star,5=GradientWipe,6=DynamicSource,7=Heart,8=ImageFile
+uniform float2 frame_size;
+uniform float2 shape_center;   // px
+uniform float2 shape_half;     // px
+uniform float rotation_rad;
+uniform float4 corner_radii;   // px: TL, TR, BR, BL
+uniform float squircle_n;      // 2..8
+uniform int poly_sides;        // 3..12
+uniform float star_inner;      // 0.1..0.95
+uniform float feather_px;
+uniform float wipe_angle_rad;
+uniform int invert_mask;
+uniform float global_opacity;
+
+// Dynamic Source Mask params
+uniform int dyn_channel;       // 0=Alpha, 1=Luma, 2=Red, 3=Green, 4=Blue
+uniform int dyn_fit;           // 0=Stretch, 1=Cover, 2=Contain
+uniform float2 dyn_tex_size;   // px
+uniform float dyn_threshold;   // 0..1
+uniform float dyn_contrast;    // 0.1..10
+uniform float dyn_feather_px;  // blur taps on dynamic source
+
+// Adjustment Mask Mode params
+uniform int mask_action;       // 0=Alpha Cutout, 1=Color/Spotlight Adjustment
+uniform float adj_brightness;  // -1..1
+uniform float adj_contrast;    // 0..2.5 (1 = neutral)
+uniform float adj_saturation;  // 0..2.5 (1 = neutral)
+uniform float adj_hue_rad;     // radians
+uniform float4 adj_tint;       // rgb=tint sRGB, w=strength 0..1
+
+sampler_state linear_clamp { Filter = Linear; AddressU = Clamp; AddressV = Clamp; };
+sampler_state linear_border {
+    Filter = Linear;
+    AddressU = Border;
+    AddressV = Border;
+    BorderColor = 00000000;
+};
+
+struct VertData {
+    float4 pos : POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData input)
+{
+    VertData output;
+    output.pos = mul(float4(input.pos.xyz, 1.0), ViewProj);
+    output.uv = input.uv;
+    return output;
+}
+
+float2 rot2d(float2 p, float rad)
+{
+    float s = sin(rad);
+    float c = cos(rad);
+    return float2(c * p.x - s * p.y, s * p.x + c * p.y);
+}
+
+// Per-corner rounded box SDF (screen space: y > 0 is bottom).
+// r = (TL, TR, BR, BL)
+float sd_round_box4(float2 p, float2 b, float4 r)
+{
+    float2 sel = (p.x > 0.0) ? r.yz : r.xw; // right: (TR,BR), left: (TL,BL)
+    float radius = (p.y > 0.0) ? sel.y : sel.x;
+    radius = clamp(radius, 0.0, min(b.x, b.y));
+    float2 q = abs(p) - b + radius;
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - radius;
+}
+
+float sd_ellipse_approx(float2 p, float2 r)
+{
+    float2 safe_r = max(r, float2(0.5, 0.5));
+    float k0 = length(p / safe_r);
+    float k1 = length(p / (safe_r * safe_r));
+    if (k1 < 1e-6)
+        return -min(safe_r.x, safe_r.y);
+    return k0 * (k0 - 1.0) / k1;
+}
+
+float sd_squircle(float2 p, float2 b, float n)
+{
+    float2 sb = max(b, float2(0.5, 0.5));
+    float2 a = max(abs(p) / sb, float2(1e-5, 1e-5));
+    float val = pow(pow(a.x, n) + pow(a.y, n), 1.0 / n) - 1.0;
+    float grad_scale = min(sb.x, sb.y);
+    return val * grad_scale;
+}
+
+float sd_regular_polygon(float2 p, float r, int n, float corner_r)
+{
+    float fn = max((float)n, 3.0);
+    float an = 6.28318530718 / fn;
+    float he = 0.5 * an;
+    float inner_r = max(r - corner_r, 0.5);
+    float ang = atan2(p.x, -p.y);
+    float bn = an * floor((ang + he) / an);
+    float2 cs = float2(cos(bn), sin(bn));
+    float2 q = float2(cs.x * p.x + cs.y * p.y, -cs.y * p.x + cs.x * p.y);
+    q.x = abs(q.x);
+    float side_len = inner_r * sin(he);
+    float2 v = float2(q.x - side_len, q.y + inner_r * cos(he));
+    float dist_edge = (v.x > 0.0) ? length(v) : (-(q.y + inner_r * cos(he)));
+    return dist_edge - corner_r;
+}
+
+float sd_star(float2 p, float r, int n, float rf, float corner_r)
+{
+    float fn = max((float)n, 3.0);
+    float inner_r = max(r - corner_r, 0.5);
+    float an = 3.14159265359 / fn;
+    float2 p_up = float2(p.x, -p.y);
+    float a = atan2(p_up.x, p_up.y);
+    float sector = abs(fmod(abs(a) + an, 2.0 * an) - an);
+    float2 q = length(p_up) * float2(sin(sector), cos(sector));
+    float2 a0 = float2(0.0, inner_r);
+    float2 a1 = inner_r * clamp(rf, 0.1, 0.95) * float2(sin(an), cos(an));
+    float2 ba = a1 - a0;
+    float2 pa = q - a0;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-5), 0.0, 1.0);
+    float2 dvec = pa - ba * h;
+    float dist = length(dvec);
+    float sgn = (ba.x * pa.y - ba.y * pa.x > 0.0) ? -1.0 : 1.0;
+    return dist * sgn - corner_r;
+}
+
+// Exact analytical 2D heart SDF (screen space +Y down -> flip to +Y up).
+// Two lobes radius R=0.54 centered at C=(0.46, 0.46), C1 tangent V-sides to tip T=(0,-1).
+float sd_heart(float2 p, float2 half_ext)
+{
+    float2 sb = max(half_ext, float2(1.0, 1.0));
+    float2 q = float2(abs(p.x) / sb.x, -p.y / sb.y);
+    const float2 T = float2(0.0, -1.0);
+    const float2 C = float2(0.46, 0.46);
+    const float R = 0.54;
+    const float2 K = float2(0.0, 0.74284271);
+    const float s = 1.43234074;
+    const float2 t_dir = float2(0.61766541, 0.78644100);
+    const float2 n_dir = float2(0.78644100, -0.61766541);
+
+    float d_unit;
+    float proj = dot(q - T, t_dir);
+    if (proj <= s) {
+        float h = clamp(proj, 0.0, s);
+        float d = length(q - (T + t_dir * h));
+        d_unit = (dot(q - T, n_dir) >= 0.0) ? d : -d;
+    } else if ((-0.46 * (q.y - 0.46) - 0.28284271 * (q.x - 0.46)) > 0.0) {
+        d_unit = -length(q - K);
+    } else {
+        d_unit = length(q - C) - R;
+    }
+    return d_unit * min(sb.x, sb.y);
+}
+
+float3 apply_hue_rotate(float3 col, float angle_rad)
+{
+    const float3 k = float3(0.57735027, 0.57735027, 0.57735027);
+    float c = cos(angle_rad);
+    float s = sin(angle_rad);
+    return col * c + cross(k, col) * s + k * dot(k, col) * (1.0 - c);
+}
+
+float sample_dyn_value(float2 uv)
+{
+    float2 sample_uv = uv;
+    if (dyn_fit != 0 && dyn_tex_size.x > 0.5 && dyn_tex_size.y > 0.5) {
+        float src_ar = frame_size.x / max(frame_size.y, 1.0);
+        float msk_ar = dyn_tex_size.x / max(dyn_tex_size.y, 1.0);
+        float2 centered = uv - 0.5;
+        if (dyn_fit == 1) { // Cover
+            if (src_ar > msk_ar)
+                centered.y *= msk_ar / src_ar;
+            else
+                centered.x *= src_ar / msk_ar;
+        } else { // Contain
+            if (src_ar > msk_ar)
+                centered.x *= src_ar / msk_ar;
+            else
+                centered.y *= msk_ar / src_ar;
+        }
+        sample_uv = centered + 0.5;
+    }
+
+    float4 m = mask_tex.Sample(linear_border, sample_uv);
+    if (dyn_channel == 1)
+        return dot(m.rgb, float3(0.2126, 0.7152, 0.0722));
+    if (dyn_channel == 2)
+        return m.r;
+    if (dyn_channel == 3)
+        return m.g;
+    if (dyn_channel == 4)
+        return m.b;
+    return m.a;
+}
+
+float eval_dynamic_mask(float2 uv)
+{
+    float val = sample_dyn_value(uv);
+    if (dyn_feather_px > 0.25) {
+        float2 off = dyn_feather_px / max(frame_size, float2(1.0, 1.0));
+        val = val * 0.28;
+        val += sample_dyn_value(uv + float2( off.x, 0.0)) * 0.12;
+        val += sample_dyn_value(uv + float2(-off.x, 0.0)) * 0.12;
+        val += sample_dyn_value(uv + float2(0.0,  off.y)) * 0.12;
+        val += sample_dyn_value(uv + float2(0.0, -off.y)) * 0.12;
+        val += sample_dyn_value(uv + float2( off.x,  off.y) * 0.707) * 0.06;
+        val += sample_dyn_value(uv + float2(-off.x,  off.y) * 0.707) * 0.06;
+        val += sample_dyn_value(uv + float2( off.x, -off.y) * 0.707) * 0.06;
+        val += sample_dyn_value(uv + float2(-off.x, -off.y) * 0.707) * 0.06;
+    }
+    return saturate((val - dyn_threshold) * dyn_contrast + 0.5);
+}
+
+float4 PSShapeMask(VertData input) : TARGET
+{
+    float4 src = fx_input.Sample(linear_clamp, input.uv);
+    float mask_cov = 1.0;
+
+    if (shape_type == 6 || shape_type == 8) {
+        mask_cov = eval_dynamic_mask(input.uv);
+    } else {
+        float2 px = input.uv * frame_size - shape_center;
+        float2 p = rot2d(px, -rotation_rad);
+        float dist = 0.0;
+
+        if (shape_type == 0) {
+            dist = sd_round_box4(p, shape_half, corner_radii);
+        } else if (shape_type == 1) {
+            dist = sd_ellipse_approx(p, shape_half);
+        } else if (shape_type == 2) {
+            dist = sd_squircle(p, shape_half, clamp(squircle_n, 2.0, 8.0));
+        } else if (shape_type == 3) {
+            float rad = min(shape_half.x, shape_half.y);
+            float cr = clamp(corner_radii.x, 0.0, rad * 0.45);
+            dist = sd_regular_polygon(p, rad, poly_sides, cr);
+        } else if (shape_type == 4) {
+            float rad = min(shape_half.x, shape_half.y);
+            float cr = clamp(corner_radii.x, 0.0, rad * 0.25);
+            dist = sd_star(p, rad, poly_sides, star_inner, cr);
+        } else if (shape_type == 7) {
+            dist = sd_heart(p, shape_half);
+        } else {
+            // Gradient wipe: positive distance along wipe normal is masked out.
+            float2 dir = float2(cos(wipe_angle_rad), sin(wipe_angle_rad));
+            dist = dot(px, dir);
+        }
+
+        float aa = max(feather_px, 1.0);
+        mask_cov = saturate(0.5 - dist / aa);
+    }
+
+    if (invert_mask != 0)
+        mask_cov = 1.0 - mask_cov;
+
+    if (mask_action == 1) {
+        if (src.a <= 1e-5)
+            return src;
+        float3 straight = saturate(src.rgb / src.a);
+        float3 c = straight * pow(2.0, adj_brightness * 1.35) + adj_brightness * 0.18;
+        c = (c - 0.5) * adj_contrast + 0.5;
+        if (abs(adj_hue_rad) > 1e-4)
+            c = apply_hue_rotate(c, adj_hue_rad);
+        float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
+        c = lerp(float3(luma, luma, luma), c, adj_saturation);
+        if (adj_tint.w > 0.001)
+            c = lerp(c, adj_tint.rgb, adj_tint.w);
+        c = saturate(c);
+        float3 final_rgb = lerp(straight, c, saturate(mask_cov * global_opacity));
+        return float4(final_rgb * src.a, src.a);
+    }
+
+    return src * (mask_cov * global_opacity);
+}
+
+technique Draw {
+    pass {
+        vertex_shader = VSDefault(input);
+        pixel_shader  = PSShapeMask(input);
+    }
+}

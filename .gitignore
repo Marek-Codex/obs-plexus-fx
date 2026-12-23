@@ -1,0 +1,8 @@
+/target
+/.build
+/.deps
+/dist
+*.user
+*.suo
+*.pdb
+*.log

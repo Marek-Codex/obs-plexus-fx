@@ -1,0 +1,59 @@
+// Plexus Source Mirror (v1.0.0)
+// Clean flip + optional floor reflection fade gradient (premultiplied-alpha safe).
+
+uniform float4x4 ViewProj;
+uniform texture2d fx_input;
+
+uniform int flip_h;
+uniform int flip_v;
+uniform int reflection_enabled;
+uniform float top_opacity;     // 0..1
+uniform float fade_height;     // 0.05..1.0
+uniform float fade_curve;      // 0.5..4.0
+uniform float opacity;         // 0..1
+uniform float4 tint_color;     // rgb + strength
+
+sampler_state linear_clamp { Filter = Linear; AddressU = Clamp; AddressV = Clamp; };
+
+struct VertData {
+    float4 pos : POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData input)
+{
+    VertData output;
+    output.pos = mul(float4(input.pos.xyz, 1.0), ViewProj);
+    output.uv = input.uv;
+    return output;
+}
+
+float4 PSMirror(VertData input) : TARGET
+{
+    float2 uv = input.uv;
+    if (flip_h != 0)
+        uv.x = 1.0 - uv.x;
+    if (flip_v != 0)
+        uv.y = 1.0 - uv.y;
+
+    float4 col = fx_input.Sample(linear_clamp, uv);
+    float mul_a = opacity;
+
+    if (reflection_enabled != 0) {
+        float ramp = saturate(1.0 - input.uv.y / max(fade_height, 0.05));
+        mul_a *= pow(ramp, max(fade_curve, 0.25)) * top_opacity;
+    }
+
+    if (tint_color.a > 0.001) {
+        col.rgb = lerp(col.rgb, tint_color.rgb * col.a, tint_color.a);
+    }
+
+    return col * mul_a;
+}
+
+technique Draw {
+    pass {
+        vertex_shader = VSDefault(input);
+        pixel_shader  = PSMirror(input);
+    }
+}
